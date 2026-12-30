@@ -383,6 +383,7 @@
     background: rgba(15, 23, 42, 0.92); color: #fef3c7;
     border: 1px solid rgba(246, 211, 121, 0.5);
     padding: 10px 22px; border-radius: 999px; font-size: 14px; font-weight: 700;
+    max-width: 92vw; text-align: center; line-height: 1.45;
     opacity: 0; pointer-events: none; transition: 0.22s ease; z-index: 60;
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
@@ -433,7 +434,7 @@
   }
   textarea { min-height: 150px; resize: vertical; line-height: 1.55; font-family: Menlo, Consolas, monospace; font-size: 12px; }
   input:focus, textarea:focus { outline: none; border-color: var(--gold); }
-  .row-inline { display: flex; gap: 8px; align-items: center; }
+  .row-inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .mini-btn {
     border: 1px solid var(--chip-border);
     background: var(--badge-bg);
@@ -573,6 +574,7 @@
       <div class="stat-line" id="rosterStats">有效人数：<b>36</b> 人 · 自动去重 <b>0</b> 行 · 当前待抽池 <b>36</b> 人</div>
       <div class="row-inline">
         <button class="mini-btn" id="applyRosterBtn">保存并应用去重名单</button>
+        <button class="mini-btn" id="exportOfflineHtmlBtn">💾 导出定制离线单文件 HTML</button>
         <button class="mini-btn danger" id="resetWinnersBtn">重置已中奖记录</button>
       </div>
     </div>
@@ -635,7 +637,12 @@
 
 <script>
 (() => {
-  const STORAGE_KEY = "annual_lottery_2027_state_v1";
+  const BOOTSTRAP = (window.__LOTTERY_BOOTSTRAP__ && typeof window.__LOTTERY_BOOTSTRAP__ === "object")
+    ? window.__LOTTERY_BOOTSTRAP__
+    : null;
+  const STORAGE_KEY = BOOTSTRAP && BOOTSTRAP.exportId
+    ? `annual_lottery_2027_state_v1_${BOOTSTRAP.exportId}`
+    : "annual_lottery_2027_state_v1";
 
   const DEFAULT_ROSTER_TEXT = [
     "林佳琪\t市场部", "周子轩\t研发部", "陈思雨\t运营部", "王俊杰\t产品部",
@@ -730,6 +737,27 @@
         return s;
       }
     } catch (_) {}
+    if (BOOTSTRAP) {
+      const s = {
+        ...defaultState(),
+        ...BOOTSTRAP,
+        winners: [],
+        roundSeq: 0,
+        currentCards: [],
+      };
+      if (!Array.isArray(s.prizes) || !s.prizes.length) {
+        s.prizes = DEFAULT_PRIZES.map((p) => ({ ...p }));
+      }
+      if (!s.prizes.some((p) => p.id === s.activePrizeId)) {
+        s.activePrizeId = s.prizes[0].id;
+      }
+      if (!Array.isArray(s.participants) || !s.participants.length) {
+        const res = parseRoster(s.rawRoster);
+        s.participants = res.list;
+        s.dedupRemoved = res.dupCount;
+      }
+      return s;
+    }
     const s = defaultState();
     const res = parseRoster(s.rawRoster);
     s.participants = res.list;
@@ -799,12 +827,12 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
-  function showToast(msg) {
+  function showToast(msg, durationMs = 2600) {
     const el = document.getElementById("toast");
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove("show"), 2600);
+    showToast._t = setTimeout(() => el.classList.remove("show"), durationMs);
   }
 
   // Offline Web Audio API synthesized sound
@@ -1346,6 +1374,137 @@
     saveState();
     renderAll();
     showToast(`已导入 ${list.length} 人（自动去重 ${dupCount} 行）`);
+  });
+
+  async function tryInlineQrDataUrl(qrImg) {
+    const src = qrImg.getAttribute("src") || "";
+    if (src.startsWith("data:")) return src;
+    if (!/^https?:/i.test(location.protocol)) return "";
+    try {
+      const resp = await fetch(src);
+      if (!resp.ok) return "";
+      const blob = await resp.blob();
+      return await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => resolve("");
+        reader.readAsDataURL(blob);
+      });
+    } catch (_) {
+      return "";
+    }
+  }
+
+  document.getElementById("exportOfflineHtmlBtn").addEventListener("click", async () => {
+    if (isRolling) {
+      showToast("请先停止当前抽奖再导出离线文件");
+      return;
+    }
+    const rosterEl = document.getElementById("rosterInput");
+    const rawInput = rosterEl.value;
+    let exportRawRoster = state.rawRoster;
+    let exportParticipants = state.participants;
+    let exportDedup = state.dedupRemoved;
+    if (rawInput.trim() && rawInput !== state.rawRoster) {
+      const parsed = parseRoster(rawInput);
+      if (!parsed.list.length) {
+        showToast("名单不能为空，请检查后重试");
+        return;
+      }
+      exportRawRoster = rawInput;
+      exportParticipants = parsed.list;
+      exportDedup = parsed.dupCount;
+      state.rawRoster = rawInput;
+      state.participants = parsed.list;
+      state.dedupRemoved = parsed.dupCount;
+      saveState();
+      renderAll();
+    }
+
+    const activePrizeValid = state.prizes.some((p) => p.id === state.activePrizeId)
+      ? state.activePrizeId
+      : state.prizes[0].id;
+
+    const exportPayload = {
+      exportId: `${Date.now().toString(36)}_${secureRandInt(1000000).toString(36)}`,
+      theme: state.theme,
+      title: state.title,
+      sub: state.sub,
+      logoDataUrl: state.logoDataUrl,
+      soundOn: state.soundOn,
+      rawRoster: exportRawRoster,
+      dedupRemoved: exportDedup,
+      participants: exportParticipants,
+      prizes: state.prizes.map((p) => ({ id: p.id, name: p.name, count: p.count })),
+      activePrizeId: activePrizeValid,
+      winners: [],
+      roundSeq: 0,
+      currentCards: [],
+    };
+
+    const safeJson = JSON.stringify(exportPayload)
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
+
+    const clonedDoc = document.documentElement.cloneNode(true);
+    clonedDoc.setAttribute("data-theme", exportPayload.theme);
+
+    const oldBoot = clonedDoc.querySelector("#__CUSTOM_BOOTSTRAP__");
+    if (oldBoot) oldBoot.remove();
+
+    const titleEl = clonedDoc.querySelector("title");
+    if (titleEl) titleEl.textContent = `${exportPayload.title} · 离线抽奖大屏`;
+
+    // Clear transient UI states so exported file opens cleanly
+    ["drawer", "overlay", "ruleModal", "tipModal"].forEach((id) => {
+      const el = clonedDoc.querySelector(`#${id}`);
+      if (el) el.classList.remove("open");
+    });
+    const toastEl = clonedDoc.querySelector("#toast");
+    if (toastEl) toastEl.classList.remove("show");
+    ["cardsGrid", "prizeStrip", "winnerLog"].forEach((id) => {
+      const el = clonedDoc.querySelector(`#${id}`);
+      if (el) el.innerHTML = "";
+    });
+
+    // Embed QR code as dataURL when available over HTTP; avoid broken relative file path offline
+    const origQrImg = document.querySelector("#tipModal img");
+    const clonedQrImg = clonedDoc.querySelector("#tipModal img");
+    if (origQrImg && clonedQrImg) {
+      const dataUrl = await tryInlineQrDataUrl(origQrImg);
+      if (dataUrl) {
+        clonedQrImg.setAttribute("src", dataUrl);
+      } else {
+        const altNote = document.createElement("div");
+        altNote.style.cssText = "font-size:12px;color:#334155;line-height:1.6;padding:12px;text-align:center;";
+        altNote.textContent = "离线单文件模式已省略外部二维码图片 · 联网打开在线版即可扫码赞赏";
+        clonedQrImg.replaceWith(altNote);
+      }
+    }
+
+    const bootScript = document.createElement("script");
+    bootScript.id = "__CUSTOM_BOOTSTRAP__";
+    bootScript.textContent = `\nwindow.__LOTTERY_BOOTSTRAP__ = ${safeJson};\n`;
+    const headEl = clonedDoc.querySelector("head");
+    if (!headEl) {
+      showToast("导出失败：缺少页面 head 结构");
+      return;
+    }
+    headEl.appendChild(bootScript);
+
+    const htmlText = "<!doctype html>\n" + clonedDoc.outerHTML;
+    const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "2027年会抽奖-定制离线版.html";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("✅ 已导出专属离线单文件！双击即可断网投屏 · 觉得省心欢迎点右上角赞赏支持 ☕", 4400);
   });
 
   document.getElementById("resetWinnersBtn").addEventListener("click", () => {
